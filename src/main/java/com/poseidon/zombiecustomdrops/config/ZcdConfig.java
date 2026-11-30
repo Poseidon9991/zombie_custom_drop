@@ -7,8 +7,12 @@ import net.minecraft.resources.ResourceLocation;                            // "
 import net.minecraft.nbt.CompoundTag;                                        // parsed NBT payload carried by a drop entry
 import net.minecraft.nbt.TagParser;                                          // vanilla SNBT ("{key:value}") text parser
 import net.minecraft.tags.TagKey;                                           // a #tag reference for entity types
+import net.minecraft.world.entity.Entity;                                   // live entity used for zombie-family class checks
 import net.minecraft.world.entity.EntityType;                               // entity types (zombie, husk, ...)
+import net.minecraft.world.entity.monster.Zombie;                           // vanilla + most modded zombie classes
+import net.minecraft.world.entity.monster.Zoglin;                           // zoglin is in the zombie family but not a Zombie subclass
 import net.minecraft.world.item.Item;                                       // item types from the item registry
+import net.minecraft.world.item.Items;                                      // vanilla item constants (AIR validation)
 import org.apache.logging.log4j.LogManager;                                 // Log4j logger factory
 import org.apache.logging.log4j.Logger;                                     // logger interface for console output
 
@@ -58,6 +62,9 @@ public final class ZcdConfig {                                              // u
     /** Hard cap on extra drop stacks per single kill (0 = unlimited). */
     public static final Supplier<Integer> MAX_DROPS_PER_KILL;                // TOML int: stop rolling after N successes
 
+    /** Remove vanilla rotten flesh drops before custom drops are added. */
+    public static final Supplier<Boolean> DISABLE_VANILLA_ROTTEN_FLESH;      // TOML boolean: suppress natural rotten flesh
+
     static {                                                                // static block - defines every config key before register()
         //? if >=1.21 {
         /*var b = new net.neoforged.neoforge.common.ModConfigSpec.Builder();   // NeoForge spec builder (same fluent API)
@@ -67,9 +74,9 @@ public final class ZcdConfig {                                              // u
 
         b.comment("Zombie Custom Drops configuration",                      // header comment written into the TOML file
                 "Each entry in extraDrops rolls independently on every matching kill.",
-                "Format: \"[entity=]item[{snbt}];chance;min;max\"",
-                "  entity : optional mob id or #tag restricting the entry (\"minecraft:drowned=...\", \"#forge:zombies=...\")",
-                "  {snbt} : optional NBT applied to the stack (\"minecraft:potion{Potion:\\\"minecraft:healing\\\"}\")",
+                "Format: \"[entity=]item[{snbt}];chance;min;max\" (1.20.1) or \"[entity=]item[components];chance;min;max\" (1.21.1)",
+                "  entity : optional mob id or #tag restricting the entry (\"minecraft:drowned=...\")",
+                "  data   : optional SNBT (1.20.1) or vanilla item components (1.21.1)",
                 "  chance : 0.0-1.0 (0.15 = 15% chance)",
                 "  min/max: optional stack-size range, defaults to 1")
          .push("drops");                                                    // open the [drops] TOML section
@@ -92,13 +99,17 @@ public final class ZcdConfig {                                              // u
         MAX_DROPS_PER_KILL = b.comment("Extra item types per kill are drawn from all successful rolls; this caps how many actually drop (0 = unlimited).")
                 .defineInRange("maxExtraDropsPerKill", 1, 0, 64);           // default 1: vanilla drops + at most one extra item type
 
+        DISABLE_VANILLA_ROTTEN_FLESH = b.comment("Remove natural vanilla rotten flesh drops before custom drops are added. Custom rotten_flesh entries can still drop.")
+                .define("disableVanillaRottenFlesh", false);                // default false - preserve vanilla loot unless requested
+
         LOOTING_BONUS = b.comment("Chance bonus per Looting enchant level on the kill (0.01 = +1% per level).")
                 .defineInRange("lootingChanceBonus", 0.01D, 0.0D, 1.0D);    // default +1%/level - vanilla rare-drop feel
 
         b.pop();                                                            // close the [drops] section
 
         b.comment("Which entities get extra drops.",                        // header comment for the filter section
-                "Plain entity ids (\"minecraft:zombie\") or entity-type tags (\"#minecraft:zombies\").")
+                "Plain entity ids (\"minecraft:zombie\") or entity-type tags (\"#your_namespace:your_tag\").",
+                "Only Zombie subclasses and zoglins can roll drops at runtime.")
          .push("filter");                                                   // open the [filter] TOML section
 
         ENTITY_FILTER = b.defineListAllowEmpty("entities",                  // key "entities" inside [filter]
@@ -122,7 +133,7 @@ public final class ZcdConfig {                                              // u
     }
 
     /** One compiled drop rule: resolved item + optional NBT + optional entity restriction + roll params. */
-    public record DropEntry(Item item, CompoundTag tag,
+    public record DropEntry(Item item, CompoundTag tag, String componentSpec,
                             EntityType<?> onlyEntity, TagKey<EntityType<?>> onlyTag,
                             float chance, int min, int max) {
         public boolean appliesTo(EntityType<?> type) {                      // does this rule fire for the mob that died?
@@ -132,14 +143,7 @@ public final class ZcdConfig {                                              // u
         }
     }
 
-    /** Hardcoded zombie-family scope: the mod is called Zombie Custom Drops - nothing else may roll drops. */
-    private static final Set<EntityType<?>> ZOMBIE_FAMILY = Set.of(         // the only entity types allowed to receive extra drops
-            EntityType.ZOMBIE,                                              // zombie
-            EntityType.HUSK,                                                // husk
-            EntityType.DROWNED,                                             // drowned
-            EntityType.ZOMBIE_VILLAGER,                                     // zombie villager
-            EntityType.ZOMBIFIED_PIGLIN                                     // zombified piglin
-    );
+    /** Runtime zombie-family scope: vanilla/modded Zombie subclasses plus zoglins may roll drops. */
 
     private static volatile List<DropEntry> entries = List.of();            // compiled drop rules - volatile so a reload swap is atomic
     private static volatile Set<EntityType<?>> entitySet = Set.of();        // resolved plain entity ids - volatile for the same reason
@@ -171,10 +175,8 @@ public final class ZcdConfig {                                              // u
                     : BuiltInRegistries.ENTITY_TYPE.getOptional(rl).orElse(null);  // resolve via the entity registry (absent mod ids -> empty)
             if (type == null) {
                 LOGGER.warn("[zombie_custom_drops] unknown entity '{}'", s);      // unknown/bad id -> warn + skip
-            } else if (!ZOMBIE_FAMILY.contains(type)) {                     // resolved but not a zombie-family mob?
-                LOGGER.warn("[zombie_custom_drops] '{}' is outside the zombie family - ignored", s);  // refuse non-zombie targets
             } else {
-                set.add(type);                                              // known zombie-family entity -> into the filter set
+                set.add(type);                                              // resolved entity -> filter set; runtime class check keeps non-zombies out
             }
         }
         entitySet = Set.copyOf(set);                                        // swap in the immutable entity set
@@ -186,18 +188,16 @@ public final class ZcdConfig {                                              // u
 
     private static DropEntry parse(String line) {                           // parse one "[entity=]item[{nbt}];chance;min;max" string
         String trimmed = line.trim();                                       // strip stray whitespace once
-        int firstSep = trimmed.indexOf(';');                                // head = item spec, tail = roll numbers
+        int firstSep = DropSyntax.indexOfTopLevel(trimmed, ';');            // head = item spec, tail = roll numbers; ignores separators inside NBT/components
         if (firstSep < 0) {                                                 // no chance field at all -> malformed
             LOGGER.warn("[zombie_custom_drops] bad drop entry '{}' (expected item;chance;min;max)", line);
             return null;
         }
-        String head = trimmed.substring(0, firstSep).trim();                // "[entity=]item[{nbt}]"
-        String tail = trimmed.substring(firstSep + 1);                      // "chance[;min;max]" - NBT lives only in head,
-                                                                          // so ';' inside {..} would still break it;
-                                                                          // keep semicolons out of NBT strings
-        String[] parts = tail.split(";");                                   // numeric fields after the head
-        if (parts.length < 1 || parts.length > 3) {                         // chance + up to min/max
-            LOGGER.warn("[zombie_custom_drops] bad drop entry '{}' (expected item;chance;min;max)", line);
+        String head = trimmed.substring(0, firstSep).trim();                // "[entity=]item[{nbt}|components]"
+        String tail = trimmed.substring(firstSep + 1);                      // "chance[;min;max]"
+        DropSyntax.Roll roll = DropSyntax.parseRoll(tail);                  // numeric roll fields, already clamped
+        if (roll == null) {
+            LOGGER.warn("[zombie_custom_drops] bad numbers in '{}'", line);
             return null;
         }
 
@@ -223,16 +223,28 @@ public final class ZcdConfig {                                              // u
                     LOGGER.warn("[zombie_custom_drops] unknown entity in '{}'", line);   // unknown mob -> skip entry
                     return null;
                 }
-                if (!ZOMBIE_FAMILY.contains(onlyEntity)) {                  // prefix names a non-zombie mob?
-                    LOGGER.warn("[zombie_custom_drops] '{}' in '{}' is outside the zombie family - ignored", ent, line);
-                    return null;                                            // dead rule - it could never fire anyway
-                }
+                // Runtime class checks keep non-zombie entities from firing even if their id is configured here.
             }
         }
 
         CompoundTag tag = null;                                             // optional NBT payload for the stack
+        String componentSpec = null;                                        // optional 1.21+ item spec including [components]
         int brace = head.indexOf('{');                                      // "item{snbt}" marker
-        if (brace >= 0) {                                                   // NBT suffix present
+        int bracket = head.indexOf('[');                                    // 1.21+ "item[components]" marker
+        if (bracket >= 0 && (brace < 0 || bracket < brace)) {               // component syntax starts before any NBT brace
+            String spec = head.trim();                                      // ItemParser expects the item id plus its [components]
+            head = head.substring(0, bracket).trim();                       // the bare item id remains
+            if (!spec.endsWith("]")) {                                      // unclosed component list -> malformed
+                LOGGER.warn("[zombie_custom_drops] unclosed components in '{}'", line);
+                return null;
+            }
+            //? if >=1.21 {
+            /*componentSpec = spec;                                          // parsed against the live registry access when the item drops
+            *///?} else {
+            LOGGER.warn("[zombie_custom_drops] item components in '{}' need Minecraft 1.21+; use NBT on 1.20.1", line);
+            return null;
+            //?}
+        } else if (brace >= 0) {                                            // NBT suffix present
             String snbt = head.substring(brace).trim();                     // everything from '{' is the tag text
             head = head.substring(0, brace).trim();                         // the bare item id remains
             if (!snbt.endsWith("}")) {                                      // unclosed NBT -> malformed
@@ -253,32 +265,24 @@ public final class ZcdConfig {                                              // u
             LOGGER.warn("[zombie_custom_drops] unknown item '{}'", head);   // unresolvable item id -> warn + skip
             return null;
         }
-        float chance;                                                       // roll probability
-        int min = 1, max = 1;                                               // stack range - both default to 1
-        try {
-            chance = Float.parseFloat(parts[0].trim());                     // field 2 = chance
-            if (parts.length >= 3) {                                        // 4 fields = item;chance;min;max
-                min = Integer.parseInt(parts[1].trim());                    // field 3 = min
-                max = Integer.parseInt(parts[2].trim());                    // field 4 = max
-            } else if (parts.length == 2) {                                 // 3 fields = item;chance;max (min stays 1)
-                max = Integer.parseInt(parts[1].trim());                    // field 3 = max
-            }
-        } catch (NumberFormatException ex) {                                // non-numeric field -> warn + skip
-            LOGGER.warn("[zombie_custom_drops] bad numbers in '{}'", line);
+        if (item == Items.AIR) {
+            LOGGER.warn("[zombie_custom_drops] air cannot be dropped in '{}'", line);
             return null;
         }
-        chance = Math.max(0f, Math.min(1f, chance));                        // clamp chance into [0, 1] - never trust TOML
-        if (min < 1) min = 1;                                               // stacks can't be smaller than 1
-        if (max < min) max = min;                                           // an inverted range collapses to min
-        return new DropEntry(item, tag, onlyEntity, onlyTag, chance, min, max);  // the compiled rule
+        return new DropEntry(item, tag, componentSpec, onlyEntity, onlyTag, roll.chance(), roll.min(), roll.max());  // the compiled rule
     }
 
     public static List<DropEntry> entries() {                               // accessor: the current compiled drop rules
         return entries;
     }
 
-    public static boolean isTarget(EntityType<?> type) {                    // does this entity type get extra drops?
-        if (!ZOMBIE_FAMILY.contains(type)) return false;                    // hard scope: creepers/skeletons/etc never roll, even via #tags
+    public static boolean isZombieFamily(Entity entity) {                   // is this live entity in the supported zombie family?
+        return entity instanceof Zombie || entity instanceof Zoglin;        // vanilla/modded zombie classes plus zoglins
+    }
+
+    public static boolean isTarget(Entity entity) {                         // does this live entity get extra drops?
+        if (!isZombieFamily(entity)) return false;                          // runtime class guard before configured filters
+        EntityType<?> type = entity.getType();                              // registry type used by the configured filter
         if (entitySet.contains(type)) return true;                          // O(1) plain-id hit
         for (TagKey<EntityType<?>> tag : entityTags) {                      // otherwise check each configured tag
             if (type.is(tag)) return true;                                  // entity is a member of the tag -> target

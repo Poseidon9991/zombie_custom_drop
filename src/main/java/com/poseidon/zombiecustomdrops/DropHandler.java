@@ -7,16 +7,20 @@ import net.minecraft.world.entity.OwnableEntity;                             // 
 import net.minecraft.world.entity.item.ItemEntity;                          // the in-world item drop entity we add to the drop list
 import net.minecraft.world.entity.player.Player;                            // used for the requirePlayerKill check (killer must be a player)
 import net.minecraft.world.item.ItemStack;                                  // stack of items carried by an ItemEntity
+import net.minecraft.world.item.Items;                                      // vanilla item constants for natural-drop filtering
+import net.minecraft.world.level.GameRules;                                 // doMobLoot gamerule check
 import net.minecraft.util.RandomSource;                                     // per-entity random source for chance + count rolls
 //? if >=1.21 {
 /*import net.neoforged.neoforge.event.entity.living.LivingDropsEvent;          // NeoForge: same event, new package
 import net.neoforged.bus.api.SubscribeEvent;                                 // NeoForge's relocated eventbus annotation
 import net.minecraft.core.component.DataComponents;                          // 1.20.5+: item data lives in typed components
 import net.minecraft.world.item.component.CustomData;                        // component wrapper that holds arbitrary item NBT
-import net.minecraft.world.item.enchantment.EnchantmentHelper;               // reads enchant levels off an item stack
 import net.minecraft.world.item.enchantment.Enchantments;                    // datapacked vanilla enchantment keys (looting)
 import net.minecraft.core.registries.Registries;                             // registry key constants (enchantment registry)
 import net.minecraft.world.entity.LivingEntity;                              // the killer who may be wielding a Looting weapon
+import net.minecraft.commands.arguments.item.ItemParser;                     // vanilla parser for item[components] syntax
+import com.mojang.brigadier.StringReader;                                    // text cursor required by ItemParser
+import com.mojang.brigadier.exceptions.CommandSyntaxException;               // malformed component syntax error type
 *///?} else {
 import net.minecraftforge.event.entity.living.LivingDropsEvent;             // Forge event fired when a living entity dies and drops loot
 import net.minecraftforge.eventbus.api.SubscribeEvent;                      // annotation that marks a method as an event handler
@@ -34,9 +38,14 @@ public final class DropHandler {                                            // u
     public static void onLivingDrops(LivingDropsEvent event) {
         var entity = event.getEntity();                                     // the entity that just died
         if (entity.level().isClientSide) return;                            // drop logic is server-only; client insertion would ghost items
-        if (!ZcdConfig.isTarget(entity.getType())) return;                  // entity type not in the filter list/tags -> no extra drops
+        if (!entity.level().getGameRules().getBoolean(GameRules.RULE_DOMOBLOOT)) return;  // respect the vanilla mob-loot gamerule
+        if (!ZcdConfig.isZombieFamily(entity)) return;                      // this mod only changes zombie-family drops
+        if (ZcdConfig.DISABLE_VANILLA_ROTTEN_FLESH.get()) {                 // natural-flesh suppression enabled?
+            event.getDrops().removeIf(drop -> drop.getItem().getItem() == Items.ROTTEN_FLESH);  // remove existing vanilla flesh before adding custom drops
+        }
+        if (!ZcdConfig.isTarget(entity)) return;                            // entity type not in the filter list/tags -> no extra drops
         if (ZcdConfig.REQUIRE_PLAYER_KILL.get()                             // kill-gating option enabled?
-                && !isPlayerKill(event.getSource())) return;                // ...and no player (or their pet) earned it -> skip (stops mob-farm loot)
+                && !isPlayerKill(event)) return;                            // ...and no player (or their pet) earned it -> skip (stops mob-farm loot)
 
         RandomSource rng = entity.getRandom();                              // the dead entity's own random source
         //? if >=1.21 {
@@ -65,29 +74,58 @@ public final class DropHandler {                                            // u
                 count += rng.nextInt(drop.max() - drop.min() + 1);          // ...roll a uniform count inside [min, max]
             }
 
-            ItemStack stack = new ItemStack(drop.item(), count);            // the rolled item stack
-            if (drop.tag() != null) {                                       // entry carried an NBT payload?
-                //? if >=1.21 {
-                /*stack.set(DataComponents.CUSTOM_DATA, CustomData.of(drop.tag().copy()));  // 1.20.5+: NBT attaches via CUSTOM_DATA component
-                *///?} else {
-                stack.setTag(drop.tag().copy());                            // Forge: attach a copy - entries are shared, never mutate them
-                //?}
-            }
+            ItemStack template = createTemplate(drop, entity);              // count-sized copies come from one parsed template
+            if (template.isEmpty()) continue;                               // malformed 1.21 components already warned -> skip this winner
+            int maxStackSize = Math.max(1, template.getMaxStackSize());     // vanilla stack cap for this item/components
+            int remaining = count;                                          // total rolled count still waiting to spawn
+            int spawnedStacks = 0;                                          // number of ItemEntity stacks emitted for this winner
+            while (remaining > 0) {                                         // split oversized counts into legal vanilla stacks
+                int stackCount = Math.min(remaining, maxStackSize);         // this entity's count never exceeds the item cap
+                ItemStack stack = template.copy();                          // copy NBT/components into this stack
+                stack.setCount(stackCount);                                 // apply the split count
 
-            ItemEntity dropEntity = new ItemEntity(                         // build the in-world drop entity
-                    entity.level(),                                         // same dimension the unit died in
-                    entity.getX(),                                          // drop at the corpse position
-                    entity.getY() + 0.3,                                    // slightly above the ground so it pops visibly
-                    entity.getZ(),
-                    stack                                                   // the rolled (possibly NBT-tagged) stack
-            );
-            event.getDrops().add(dropEntity);                               // append to Forge's drop list - other mods can still veto it
+                ItemEntity dropEntity = new ItemEntity(                     // build the in-world drop entity
+                        entity.level(),                                     // same dimension the unit died in
+                        entity.getX(),                                      // drop at the corpse position
+                        entity.getY() + 0.3,                                // slightly above the ground so it pops visibly
+                        entity.getZ(),
+                        stack                                               // the rolled (possibly NBT-tagged) stack
+                );
+                dropEntity.setDefaultPickUpDelay();                         // match vanilla mob drops - no instant vacuum pickup
+                event.getDrops().add(dropEntity);                           // append to Forge's drop list - other mods can still veto it
+                remaining -= stackCount;                                    // count down what is left to spawn
+                spawnedStacks++;                                            // track the split for debug output
+            }
 
             if (ZcdConfig.debug()) {                                        // debugLog config on? -> log the roll result
-                LOGGER.info("[zombie_custom_drops] {} dropped {} x{} (winners {})",
-                        entity.getType().toString(), drop.item(), count, winners.size());
+                LOGGER.info("[zombie_custom_drops] {} dropped {} x{} in {} stack(s) (winners {})",
+                        entity.getType().toString(), drop.item(), count, spawnedStacks, winners.size());
             }
         }
+    }
+
+    private static ItemStack createTemplate(ZcdConfig.DropEntry drop, Entity entity) {  // build the count=1 item template used by split drops
+        //? if >=1.21 {
+        /*if (drop.componentSpec() != null) {                                // 1.21+ vanilla item[components] syntax present?
+            try {
+                ItemParser.ItemResult parsed = new ItemParser(entity.registryAccess()).parse(new StringReader(drop.componentSpec()));  // resolve components against live datapack registries
+                return new ItemStack(parsed.item(), 1, parsed.components()); // typed components - potions/enchants/names behave like /give
+            } catch (CommandSyntaxException ex) {
+                LOGGER.warn("[zombie_custom_drops] bad components in '{}' ({})", drop.componentSpec(), ex.getMessage());
+                return ItemStack.EMPTY;                                     // malformed config -> skip this drop instead of crashing the death event
+            }
+        }
+        *///?}
+
+        ItemStack stack = new ItemStack(drop.item());                       // plain count=1 template
+        if (drop.tag() != null) {                                           // entry carried an NBT payload?
+            //? if >=1.21 {
+            /*stack.set(DataComponents.CUSTOM_DATA, CustomData.of(drop.tag().copy()));  // 1.20.5+: custom NBT attaches via CUSTOM_DATA component
+            *///?} else {
+            stack.setTag(drop.tag().copy());                                // Forge: attach a copy - entries are shared, never mutate them
+            //?}
+        }
+        return stack;                                                       // ready for count-sized copies
     }
 
     //? if >=1.21 {
@@ -95,19 +133,21 @@ public final class DropHandler {                                            // u
         Entity killer = source.getEntity();                                 // the entity credited with the killing damage
         if (!(killer instanceof LivingEntity living)) return 0;             // environment/trap kill -> no wielder, no looting
         var ench = living.level().registryAccess()                          // dynamic registry access (enchantments are datapacked now)
-                .registryOrThrow(Registries.ENCHANTMENT)                    // the enchantment registry - always present
-                .getHolderOrThrow(Enchantments.LOOTING);                    // holder for minecraft:looting
-        return EnchantmentHelper.getItemEnchantmentLevel(ench, living.getMainHandItem());  // Looting level on the held weapon
+                .lookupOrThrow(Registries.ENCHANTMENT)                      // the enchantment registry lookup - always present
+                .getOrThrow(Enchantments.LOOTING);                          // holder for minecraft:looting
+        ItemStack weapon = source.getWeaponItem();                          // projectile kills keep the weapon that fired them
+        if (weapon == null) weapon = living.getMainHandItem();              // direct melee/environment sources fall back to the held item
+        return weapon.getEnchantmentLevel(ench);                            // NeoForge gameplay enchantment level, including modded hooks
     }
     *///?}
 
-    private static boolean isPlayerKill(DamageSource source) {              // did a player - or a player's pet - land the kill?
-        Entity killer = source.getEntity();                                 // the entity credited with the killing damage
+    private static boolean isPlayerKill(LivingDropsEvent event) {           // did a player - or a player's pet - earn the kill?
+        Entity killer = event.getSource().getEntity();                      // the entity credited with the killing damage
         if (killer instanceof Player) return true;                          // direct player kill (sword, bow shot credited to shooter, etc.)
         if (killer instanceof OwnableEntity pet) {                          // wolf/cat/other tamed animal made the kill
             return pet.getOwner() instanceof Player;                        // ...count it if a player owns the pet
         }
-        return false;                                                       // mob, trap or environment kill -> not a player kill
+        return event.isRecentlyHit() && event.getEntity().getKillCredit() instanceof Player;  // vanilla player-kill credit covers fire/fall finishers
     }
 
     private DropHandler() {}                                                // private ctor - utility class, no instances

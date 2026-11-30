@@ -73,6 +73,7 @@ if (isNeoForge) {
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 repositories {
+    mavenCentral()
     maven {
         url = 'https://maven.parchmentmc.org'
     }
@@ -89,18 +90,32 @@ if (!isNeoForge) {
     }
 }
 
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+}
+
+tasks.named('test', Test).configure {
+    useJUnitPlatform()
+}
+
 tasks.named('processResources', ProcessResources).configure {
-    // Both manifest files (mods.toml + neoforge.mods.toml) ride in every jar -
-    // each loader only reads its own, so every node's gradle.properties must
-    // provide both key sets for the expansion.
+    // Ship only the manifest format owned by this loader. NeoForge generates
+    // pack.mcmeta synthetically, so the Forge-oriented static file stays out.
     var replaceProperties = [
             minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
-            forge_version: forge_version, forge_version_range: forge_version_range,
-            neoforge_version_range: neoforge_version_range,
             loader_version_range: loader_version_range,
             mod_id: mod_id, mod_name: mod_name, mod_license: mod_license, mod_version: mod_version,
             mod_authors: mod_authors, mod_description: mod_description,
     ]
+    if (isNeoForge) {
+        exclude 'META-INF/mods.toml'
+        exclude 'pack.mcmeta'
+        replaceProperties.neoforge_version_range = neoforge_version_range
+    } else {
+        exclude 'META-INF/neoforge.mods.toml'
+        replaceProperties.forge_version_range = forge_version_range
+    }
     inputs.properties replaceProperties
 
     filesMatching(['META-INF/mods.toml', 'META-INF/neoforge.mods.toml', 'pack.mcmeta']) {

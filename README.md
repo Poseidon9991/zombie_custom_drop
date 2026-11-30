@@ -24,12 +24,13 @@ with vanilla and modded items alike.
 
 - **Per-entry drop rules** — `item;chance;min;max`, each entry rolls independently
 - **Per-entity tables** — prefix an entry with a mob id or tag (`drowned=...`) so only that mob drops it
-- **Item NBT support** — attach SNBT to any drop: potions, enchanted gear, named quest items
+- **Item data support** — 1.20.1 uses SNBT; 1.21.1 uses vanilla item components plus custom SNBT
 - **Looting scaling** — optional `lootingChanceBonus` raises every roll per Looting level on the kill
 - **Per-kill cap** — all entries roll; the winners are drawn from a hat, `maxExtraDropsPerKill` (default `1`) decides how many actually drop
-- **Zombie family only** — zombie, husk, drowned, zombie villager, zombified piglin; other mobs in `entities` are refused (even via tags)
+- **Rotten-flesh control** — optional `disableVanillaRottenFlesh` removes natural vanilla flesh drops
+- **Zombie family only** — vanilla zombies, zoglins, and modded `Zombie` subclasses; other mobs never roll drops
 - **Modded items welcome** — any `namespace:item` id, including TaCZ ammo, mod currency, quest items
-- **Entity-type tags** — `#minecraft:undead`, `#forge:zombies`, any tag you want
+- **Entity-type tags** — any entity-type tag present in your Minecraft/loader version
 - **Player-kill option** — gate drops behind player kills to keep mob farms honest (pet kills count too)
 - **Hot reload** — `/reload`-free: config changes apply on file save
 - **Zero dependencies** — one jar per loader (Forge 1.20.1 + NeoForge 1.21.1)
@@ -40,11 +41,11 @@ with vanilla and modded items alike.
 
 ```toml
 [drops]
-# Each entry rolls independently: "[entity=]item[{nbt}];chance;min;max"
-#   entity = optional mob id or #tag restricting this entry
-#   {nbt}  = optional NBT applied to the dropped stack
-#   chance = 0.0-1.0   (0.15 = 15% chance)
-#   min/max = optional stack-size range, defaults to 1
+# Each entry rolls independently: "[entity=]item[itemdata];chance;min;max"
+#   entity   = optional mob id or #tag restricting this entry
+#   itemdata = optional {snbt} (1.20.1) or [components] (1.21.1)
+#   chance   = 0.0-1.0   (0.15 = 15% chance)
+#   min/max  = optional stack-size range, defaults to 1
 extraDrops = [
     "minecraft:rotten_flesh;0.35;1;2",    # common junk
     "minecraft:bone;0.20;1;2",
@@ -56,13 +57,14 @@ extraDrops = [
     "minecraft:ender_pearl;0.04;1;1",     # rare
     "minecraft:blaze_rod;0.03;1;1",       # rarest
     "minecraft:drowned=minecraft:copper_ingot;0.30;1;3",  # drowned-only drop
-    "#forge:zombies=tacz:ammo;0.05;4;12",                 # modded items work too
-    "minecraft:zombie=minecraft:potion{Potion:\"minecraft:healing\"};0.02"  # NBT drops
+    "tacz:ammo;0.05;4;12"                                    # modded items work too
 ]
 # Winners are drawn from all successful rolls; this caps how many drop (0 = unlimited)
 maxExtraDropsPerKill = 1
 # Extra chance per Looting level on the kill (0.01 = +1% per level)
 lootingChanceBonus = 0.01
+# true = remove natural vanilla rotten flesh before custom drops are added
+disableVanillaRottenFlesh = false
 
 [filter]
 # Entities that roll extra drops. Plain ids or #namespace:entity_type_tag.
@@ -80,15 +82,30 @@ requirePlayerKill = false
 debugLog = false
 ```
 
+`disableVanillaRottenFlesh` only removes natural vanilla drops and applies to
+zombie-family mobs even when they are not in the custom-drop entity filter. The
+default `extraDrops` table also contains a custom rotten-flesh rule; remove that
+rule too if zombies should never drop flesh.
+
 ### Entry format
 
 | Field   | Type          | Example                                        | Notes                                    |
 |---------|---------------|------------------------------------------------|------------------------------------------|
 | entity  | `mod:mob` or `#tag` | `minecraft:drowned=`                       | Optional prefix — entry only fires for that mob |
 | item    | `mod:item`    | `tacz:ammo`                                    | Any registered item — modded included    |
-| {nbt}   | SNBT          | `{Potion:"minecraft:healing"}`                 | Optional — NBT data copied onto the stack |
+| itemdata | SNBT/components | `{Potion:"minecraft:healing"}` or `[potion_contents="minecraft:healing"]` | Optional item data |
 | chance  | `0.0`–`1.0`   | `0.08` (8%)                                    | Rolled independently per kill            |
 | min/max | int           | `4;12`                                         | Stack range; omit both to default to 1   |
+
+Version-specific item data examples:
+
+```toml
+# Forge 1.20.1 — SNBT
+"minecraft:zombie=minecraft:potion{Potion:\"minecraft:healing\"};0.02"
+
+# NeoForge 1.21.1 — vanilla item components
+"minecraft:zombie=minecraft:potion[potion_contents=\"minecraft:healing\"];0.02"
+```
 
 ## Build
 
