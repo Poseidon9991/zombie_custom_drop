@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.png" alt="Zombie Custom Drops Banner" width="100%">
+  <img src="docs/banner.jpg" alt="Zombie Custom Drops Banner" width="100%">
 </p>
 
 <p align="center">

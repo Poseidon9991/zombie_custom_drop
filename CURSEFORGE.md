@@ -1,4 +1,4 @@
-![Zombie Custom Drops Banner](https://raw.githubusercontent.com/Poseidon9991/zombie_custom_drop/main/docs/banner.png)
+![Zombie Custom Drops Banner](https://raw.githubusercontent.com/Poseidon9991/zombie_custom_drop/main/docs/banner.jpg)
 
 ![Supported on Forge](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/supported/forge_vector.svg)
 ![Supported on NeoForge](https://cdn.jsdelivr.net/npm/@intergrav/devins-badges@3/assets/cozy/supported/neoforge_vector.svg)
